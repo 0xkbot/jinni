@@ -1,4 +1,4 @@
-import json
+from itertools import pairwise
 
 from analyst.core.contract import ISSUE_KIND_ERROR, ISSUE_KIND_WARN
 from analyst.core.llm.client import LlmClient
@@ -28,7 +28,6 @@ class Compactor:
     def __init__(self, llm_client: LlmClient, settings: dict[str, object]) -> None:
         self.llm_client = llm_client
         self.settings = settings
-        self._cost_milli = 0
         self._last_input_tokens: int | None = None
 
     async def complete_round(self, transcript_turns: list[dict], footer_turns: list[dict],
@@ -52,25 +51,15 @@ class Compactor:
             if not compacted:
                 return {"status": COMPACTION_STATUS_CONTEXT_OVERFLOW,
                         "detail": f"regular eviction and full-history eviction are both exhausted, and the provider still rejects this round's main request as exceeding the context: {result['detail']}"}
-        self._add_result_cost(result)
         if result["status"] != CALL_STATUS_COMPLETED:
             return {**result, "status": COMPACTION_STATUS_FAILED}
         completion = result["completion"]
         self._last_input_tokens = completion["usage"]["input_tokens"]
         return {"status": COMPACTION_STATUS_COMPLETED, "completion": completion}
 
-    def get_cost_milli(self) -> int:
-        return self._cost_milli
-
-    def _add_result_cost(self, result: dict[str, object]) -> None:  # Result
-        if result["status"] == CALL_STATUS_COMPLETED:
-            self._cost_milli += result["completion"]["llm_call"]["cost_milli"]
-        elif "cost_milli" in result:
-            self._cost_milli += result["cost_milli"]
-
     async def _evict_history(self, transcript_turns: list[dict], evict_all: bool) -> bool:
         assistant_indexes = [index for index, turn in enumerate(transcript_turns) if turn["role"] == ROLE_ASSISTANT]
-        round_groups = list(zip(assistant_indexes, [*assistant_indexes[1:], len(transcript_turns)], strict=True))
+        round_groups = list(pairwise([*assistant_indexes, len(transcript_turns)]))
         evicted_groups = round_groups if evict_all else round_groups[:max(1, len(round_groups) // 2)]
         prefix_end = round_groups[0][0] if round_groups else len(transcript_turns)
         stop = evicted_groups[-1][1] if evicted_groups else prefix_end
@@ -86,14 +75,14 @@ class Compactor:
             result = await self.llm_client.complete_json(render_history_compaction_instructions(),
                                                          render_history_compaction_input([*summary_turns, *batch_turns]),
                                                          _HISTORY_SUMMARY_SCHEMA, ISSUE_KIND_WARN)
-            self._add_result_cost(result)
             if result["status"] == CALL_STATUS_CONTEXT_EXCEEDED and batch_size > 1:
                 batch_size = 1 if position == 0 else batch_size // 2
                 continue
             if result["status"] != CALL_STATUS_COMPLETED:
                 return False
-            summary_turns = [{"role": ROLE_HISTORY, **json.loads(result["completion"]["text"])}]
+            summary_turns = [{"role": ROLE_HISTORY, **result["value"]}]
             position += batch_size
             batch_size = len(units) - position
         transcript_turns[1:stop] = summary_turns
         return True
+

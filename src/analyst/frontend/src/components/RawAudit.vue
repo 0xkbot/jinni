@@ -51,7 +51,8 @@ function is_section_open(document, key) {
     ((document.original.kind === "llm_response" &&
       key !== "tool_calls" &&
       (key === "text" || document.partitions[key].length > 0)) ||
-      key === "llm_failure")
+      key === "llm_failure" ||
+      key === "llm_retry")
   );
 }
 const labels = {
@@ -174,7 +175,9 @@ const documents = computed(() => {
           ? "实际结算"
           : line.kind === "llm_failure"
             ? "失败现场"
-            : line.kind,
+            : line.kind === "llm_retry"
+              ? "重试现场"
+              : line.kind,
       partitions: { [line.kind]: line.detail },
     };
   });

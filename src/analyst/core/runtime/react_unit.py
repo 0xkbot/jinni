@@ -206,7 +206,7 @@ class ReactUnit(ABC):
         self._failed_round_receipts: list[dict] = []
         self._failed_round_count = 0
         self._budget_issue_written = False
-        # Compactor cost already charged to the analysis ledger; the next settlement charges only the increment.
+        # LLM cost already charged to the analysis ledger; the next settlement charges only the increment.
         self._settled_cost_milli = 0
 
     @abstractmethod
@@ -237,193 +237,192 @@ class ReactUnit(ABC):
         return {"result": page.get_next_window(validated_input), "diagnostics": execution.diagnostics}
 
     async def run_unit(self) -> dict[str, object]:  # Result，status ∈ UNIT_STATUSES
-        if self.task_id == ROOT_TASK_ID and state.g_user_input_queue is not None:
-            return await self._run_interaction()
         try:
-            # 首轮不等待也不投递下游结局；汇合只发生在 terminal 调用内。
-            first_turn = await self.build_first_turn()
-            background = task_background.build_task_background(self.task_id)
-            self._transcript.append({"role": ROLE_USER, "content": render_markdown(
-                {"Task background": background.pop("Task background"), **first_turn, **background})})
-            while True:
-                if state.read_work_status() != ANALYSIS_STATUS_RUNNING:
-                    status = UNIT_STATUS_CANCEL
+            if self.task_id == ROOT_TASK_ID and state.g_user_input_queue is not None:
+                return await self._run_interaction()
+            return await self._run_analysis()
+        finally:
+            self._settle_cost()
+            await self._llm_client.close_llm_client()
+
+    async def _run_analysis(self) -> dict[str, object]:
+        # 首轮不等待也不投递下游结局；汇合只发生在 terminal 调用内。
+        first_turn = await self.build_first_turn()
+        background = task_background.build_task_background(self.task_id)
+        self._transcript.append({"role": ROLE_USER, "content": render_markdown(
+            {"Task background": background.pop("Task background"), **first_turn, **background})})
+        while True:
+            if state.read_work_status() != ANALYSIS_STATUS_RUNNING:
+                status = UNIT_STATUS_CANCEL
+                break
+            if state.g_budget_ledger.is_budget_exhausted():
+                self._close_requested = True
+                if not self._budget_issue_written:
+                    self._budget_issue_written = True
+                    state.g_analysis_log.add_issue_line({
+                        "occurred_at": build_utc_timestamp(), "kind": ISSUE_KIND_WARN, "task_id": self.task_id, "messages": [
+                            f"Analysis-level budget exhausted ({state.g_budget_ledger.describe_remaining()}); this task stops investigating and moves to closing.",
+                            "From now on it only completes downstream reconciliation, necessary review and the report; report-round cost is still charged to the analysis-level budget."]})
+            # The round right after a terminal delivered outcomes is always reconcile, even when convergence was requested.
+            if self._outcomes_delivered:
+                unit_mode = UNIT_MODE_RECONCILE
+            elif self._close_requested:
+                unit_mode = UNIT_MODE_REPORT_ONLY
+            elif self._reconciling:
+                unit_mode = UNIT_MODE_RECONCILE
+            else:
+                unit_mode = UNIT_MODE_WORK
+            self._outcomes_delivered = False
+            provider_tools = (tuple(tool for tool in self._executable_tools if tool.is_terminal) if unit_mode == UNIT_MODE_REPORT_ONLY
+                              else self._executable_tools)
+            # FooterBlocks is assembled and rendered in one place.
+            blocks: dict[str, object] = {}
+            if unit_mode != UNIT_MODE_REPORT_ONLY:
+                if state.g_budget_ledger.has_time_limit():
+                    blocks["Remaining time (s)"] = round(state.g_budget_ledger.get_remaining_time_s(), 1)
+                if state.g_budget_ledger.has_cost_limit():
+                    blocks["Remaining cost (thousandths of the pricing unit)"] = state.g_budget_ledger.get_remaining_cost_milli()
+            child_task_index = task_background.build_child_task_index(self.task_id)
+            if child_task_index is not None:
+                blocks["Child task index"] = child_task_index
+            if unit_mode in _PHASE_GUIDANCE:
+                blocks["Phase guidance"] = _PHASE_GUIDANCE[unit_mode]
+            previous_turn = self._transcript[-1]
+            if (previous_turn["role"] == ROLE_ASSISTANT and not previous_turn["tool_calls"]
+                    and not previous_turn["malformed_tool_calls"]):
+                terminal_names = ", ".join(tool.name for tool in provider_tools if tool.is_terminal)
+                # 中文译文：本次回复没有工具调用。现在调用 {terminal_names} 提交完整报告。
+                # 中文译文：本次回复没有工具调用。提交工具：{terminal_names}。
+                guidance = (f"This reply contains no tool call. Call {terminal_names} now to submit the complete report."
+                            if unit_mode == UNIT_MODE_REPORT_ONLY
+                            else f"This reply contains no tool call. Submission tool: {terminal_names}.")
+                blocks["Phase guidance"] = (blocks["Phase guidance"] + "\n" if "Phase guidance" in blocks else "") + guidance
+            # The footer is sent only when it carries a block; an empty footer would read as a repeated user prompt.
+            footer_turns = [{"role": ROLE_USER, "content": render_markdown(blocks)}] if blocks else []
+            outcome = await self._compactor.complete_round(self._transcript, footer_turns, provider_tools)
+            self._settle_cost()
+            if outcome["status"] == COMPACTION_STATUS_FAILED:
+                status = UNIT_STATUS_FAILED
+                break
+            if outcome["status"] == COMPACTION_STATUS_CONTEXT_OVERFLOW:
+                state.g_analysis_log.add_issue_line({
+                    "occurred_at": build_utc_timestamp(), "kind": ISSUE_KIND_ERROR, "task_id": self.task_id, "messages": [
+                        f"The session context still cannot hold this round's request after history eviction: {outcome['detail']}",
+                        "The current task cannot call the model any further and ends as failed; the tool archive and published files are kept."]})
+                status = UNIT_STATUS_FAILED
+                break
+            completion = outcome["completion"]
+            self._transcript.append({"role": ROLE_ASSISTANT, "content": completion["text"],
+                                    **({"reasoning": completion["reasoning"]} if "reasoning" in completion else {}),
+                                    "tool_calls": completion["tool_calls"],
+                                    "malformed_tool_calls": completion["malformed_tool_calls"]})
+            llm_call_number = completion["llm_call"]["llm_call_number"]
+            # Calls resolve against the full executable table, not the provider view; report_only admits only terminal.
+            tools_by_name = {tool.name: tool for tool in self._executable_tools
+                             if unit_mode != UNIT_MODE_REPORT_ONLY or tool.is_terminal}
+            receipts: list[dict] = []
+            terminal_succeeded = cancelled = False
+            for tool_call in completion["tool_calls"]:
+                tool_name, raw_input = tool_call["tool_name"], tool_call["raw_input"]
+                if terminal_succeeded:
+                    result = self._add_rejection(tool_call["provider_call_id"],
+                                                 f"The terminal submission in this reply succeeded; {tool_name}, which came after it, was not executed.", {})
+                elif state.read_work_status() != ANALYSIS_STATUS_RUNNING:
+                    cancelled = True
                     break
-                if state.g_budget_ledger.is_budget_exhausted():
-                    self._close_requested = True
-                    if not self._budget_issue_written:
-                        self._budget_issue_written = True
-                        state.g_analysis_log.add_issue_line({
-                            "occurred_at": build_utc_timestamp(), "kind": ISSUE_KIND_WARN, "task_id": self.task_id, "messages": [
-                                f"Analysis-level budget exhausted ({state.g_budget_ledger.describe_remaining()}); this task stops investigating and moves to closing.",
-                                "From now on it only completes downstream reconciliation, necessary review and the report; report-round cost is still charged to the analysis-level budget."]})
-                # The round right after a terminal delivered outcomes is always reconcile, even when convergence was requested.
-                if self._outcomes_delivered:
-                    unit_mode = UNIT_MODE_RECONCILE
-                elif self._close_requested:
-                    unit_mode = UNIT_MODE_REPORT_ONLY
-                elif self._reconciling:
-                    unit_mode = UNIT_MODE_RECONCILE
+                elif tool_name not in tools_by_name:
+                    # 名字写错与阶段不可用分开说，并点名现在能调的名字：报告轮里只剩 terminal，模型丢掉前缀会无限重试。
+                    available = ", ".join(tool.name for tool in provider_tools)
+                    reason = ("is not available in the current phase" if any(tool.name == tool_name for tool in self._executable_tools)
+                              else "does not exist; check the full tool name")
+                    result = self._add_rejection(tool_call["provider_call_id"],
+                                                 f"Tool {tool_name} {reason}; this call was not executed. Currently callable: {available}.", {})
                 else:
-                    unit_mode = UNIT_MODE_WORK
-                self._outcomes_delivered = False
-                provider_tools = (tuple(tool for tool in self._executable_tools if tool.is_terminal) if unit_mode == UNIT_MODE_REPORT_ONLY
-                                  else self._executable_tools)
-                # FooterBlocks is assembled and rendered in one place.
-                blocks: dict[str, object] = {}
-                if unit_mode != UNIT_MODE_REPORT_ONLY:
-                    if state.g_budget_ledger.has_time_limit():
-                        blocks["Remaining time (s)"] = round(state.g_budget_ledger.get_remaining_time_s(), 1)
-                    if state.g_budget_ledger.has_cost_limit():
-                        blocks["Remaining cost (thousandths of the pricing unit)"] = state.g_budget_ledger.get_remaining_cost_milli()
-                child_task_index = task_background.build_child_task_index(self.task_id)
-                if child_task_index is not None:
-                    blocks["Child task index"] = child_task_index
-                if unit_mode in _PHASE_GUIDANCE:
-                    blocks["Phase guidance"] = _PHASE_GUIDANCE[unit_mode]
-                previous_turn = self._transcript[-1]
-                if (previous_turn["role"] == ROLE_ASSISTANT and not previous_turn["tool_calls"]
-                        and not previous_turn["malformed_tool_calls"]):
-                    terminal_names = ", ".join(tool.name for tool in provider_tools if tool.is_terminal)
-                    # 中文译文：本次回复没有工具调用。现在调用 {terminal_names} 提交完整报告。
-                    # 中文译文：本次回复没有工具调用。提交工具：{terminal_names}。
-                    guidance = (f"This reply contains no tool call. Call {terminal_names} now to submit the complete report."
-                                if unit_mode == UNIT_MODE_REPORT_ONLY
-                                else f"This reply contains no tool call. Submission tool: {terminal_names}.")
-                    blocks["Phase guidance"] = (blocks["Phase guidance"] + "\n" if "Phase guidance" in blocks else "") + guidance
-                # The footer is sent only when it carries a block; an empty footer would read as a repeated user prompt.
-                footer_turns = [{"role": ROLE_USER, "content": render_markdown(blocks)}] if blocks else []
-                outcome = await self._compactor.complete_round(self._transcript, footer_turns, provider_tools)
-                self._settle_cost()
-                if outcome["status"] == COMPACTION_STATUS_FAILED:
-                    status = UNIT_STATUS_FAILED
-                    break
-                if outcome["status"] == COMPACTION_STATUS_CONTEXT_OVERFLOW:
+                    tool = tools_by_name[tool_name]
+                    result = await self._call_tool(tool, tool_call, llm_call_number)
+                    terminal_succeeded = tool.is_terminal and result["status"] == TOOL_STATUS_OK
+                receipts.append({"tool_name": tool_name, "input": raw_input, "result": result})
+            if cancelled:
+                status = UNIT_STATUS_CANCEL
+                break
+            for malformed_call in completion["malformed_tool_calls"]:
+                result = self._add_rejection(
+                    malformed_call["provider_call_id"],
+                    f"This tool call was not executed: {malformed_call['reason']}",
+                    {"arguments": malformed_call["arguments"]})
+                receipts.append({"tool_name": malformed_call["tool_name"], "input": malformed_call["arguments"],
+                                 "result": result})
+            if terminal_succeeded:
+                status = UNIT_STATUS_SUCCESS
+                break
+            # Failed receipts never advance a Page, so an identical all-failed round is also at the same paging position.
+            if receipts and all(receipt["result"]["status"] == TOOL_STATUS_FAILED for receipt in receipts):
+                self._failed_round_count = self._failed_round_count + 1 if receipts == self._failed_round_receipts else 1
+                self._failed_round_receipts = receipts
+            else:
+                self._failed_round_count, self._failed_round_receipts = 0, []
+            if self._failed_round_count >= _NO_PROGRESS_ROUNDS:
+                if unit_mode == UNIT_MODE_REPORT_ONLY:
+                    # 报告轮已没有可收敛的方向：同一失败连续出现即结束，否则每轮都在烧预算。
                     state.g_analysis_log.add_issue_line({
                         "occurred_at": build_utc_timestamp(), "kind": ISSUE_KIND_ERROR, "task_id": self.task_id, "messages": [
-                            f"The session context still cannot hold this round's request after history eviction: {outcome['detail']}",
-                            "The current task cannot call the model any further and ends as failed; the tool archive and published files are kept."]})
+                            f"For {self._failed_round_count} consecutive report rounds the same calls got the same failed receipt and the model did not submit a report: {receipts[0]['result']['detail']}",
+                            "The current task ends as failed; the tool archive and published files are kept."]})
                     status = UNIT_STATUS_FAILED
                     break
-                completion = outcome["completion"]
-                self._transcript.append({"role": ROLE_ASSISTANT, "content": completion["text"],
-                                        **({"reasoning": completion["reasoning"]} if "reasoning" in completion else {}),
-                                        "tool_calls": completion["tool_calls"],
-                                        "malformed_tool_calls": completion["malformed_tool_calls"]})
-                llm_call_number = completion["llm_call"]["llm_call_number"]
-                # Calls resolve against the full executable table, not the provider view; report_only admits only terminal.
-                tools_by_name = {tool.name: tool for tool in self._executable_tools
-                                 if unit_mode != UNIT_MODE_REPORT_ONLY or tool.is_terminal}
-                receipts: list[dict] = []
-                terminal_succeeded = cancelled = False
-                for tool_call in completion["tool_calls"]:
-                    tool_name, raw_input = tool_call["tool_name"], tool_call["raw_input"]
-                    if terminal_succeeded:
-                        result = self._add_rejection(tool_call["provider_call_id"],
-                                                     f"The terminal submission in this reply succeeded; {tool_name}, which came after it, was not executed.", {})
-                    elif state.read_work_status() != ANALYSIS_STATUS_RUNNING:
-                        cancelled = True
-                        break
-                    elif tool_name not in tools_by_name:
-                        # 名字写错与阶段不可用分开说，并点名现在能调的名字：报告轮里只剩 terminal，模型丢掉前缀会无限重试。
-                        available = ", ".join(tool.name for tool in provider_tools)
-                        reason = ("is not available in the current phase" if any(tool.name == tool_name for tool in self._executable_tools)
-                                  else "does not exist; check the full tool name")
-                        result = self._add_rejection(tool_call["provider_call_id"],
-                                                     f"Tool {tool_name} {reason}; this call was not executed. Currently callable: {available}.", {})
-                    else:
-                        tool = tools_by_name[tool_name]
-                        result = await self._call_tool(tool, tool_call, llm_call_number)
-                        terminal_succeeded = tool.is_terminal and result["status"] == TOOL_STATUS_OK
-                    receipts.append({"tool_name": tool_name, "input": raw_input, "result": result})
-                if cancelled:
-                    status = UNIT_STATUS_CANCEL
-                    break
-                for malformed_call in completion["malformed_tool_calls"]:
-                    result = self._add_rejection(
-                        malformed_call["provider_call_id"],
-                        f"This tool call was not executed: {malformed_call['reason']}",
-                        {"arguments": malformed_call["arguments"]})
-                    receipts.append({"tool_name": malformed_call["tool_name"], "input": malformed_call["arguments"],
-                                     "result": result})
-                if terminal_succeeded:
-                    status = UNIT_STATUS_SUCCESS
-                    break
-                # Failed receipts never advance a Page, so an identical all-failed round is also at the same paging position.
-                if receipts and all(receipt["result"]["status"] == TOOL_STATUS_FAILED for receipt in receipts):
-                    self._failed_round_count = self._failed_round_count + 1 if receipts == self._failed_round_receipts else 1
-                    self._failed_round_receipts = receipts
-                else:
-                    self._failed_round_count, self._failed_round_receipts = 0, []
-                if self._failed_round_count >= _NO_PROGRESS_ROUNDS:
-                    if unit_mode == UNIT_MODE_REPORT_ONLY:
-                        # 报告轮已没有可收敛的方向：同一失败连续出现即结束，否则每轮都在烧预算。
-                        state.g_analysis_log.add_issue_line({
-                            "occurred_at": build_utc_timestamp(), "kind": ISSUE_KIND_ERROR, "task_id": self.task_id, "messages": [
-                                f"For {self._failed_round_count} consecutive report rounds the same calls got the same failed receipt and the model did not submit a report: {receipts[0]['result']['detail']}",
-                                "The current task ends as failed; the tool archive and published files are kept."]})
-                        status = UNIT_STATUS_FAILED
-                        break
-                    self._close_requested = True
-        finally:
-            await self._llm_client.close_llm_client()
-        self._settle_cost()
+                self._close_requested = True
         return {"status": status}
 
     async def _run_interaction(self) -> dict[str, object]:
-        try:
-            self._transcript = self._load_interaction_history()
-            first_message = await state.g_user_input_queue.get()
-            if first_message is None:
-                return {"status": UNIT_STATUS_SUCCESS}
-            messages = [first_message]
-            while True:
+        self._transcript = self._load_interaction_history()
+        first_message = await state.g_user_input_queue.get()
+        if first_message is None:
+            return {"status": UNIT_STATUS_SUCCESS}
+        messages = [first_message]
+        while True:
+            while not state.g_user_input_queue.empty():
+                message = state.g_user_input_queue.get_nowait()
+                if message is not None:
+                    messages.append(message)
+            if messages:
+                state.archive_user_messages(messages)
+                self._transcript.extend({"role": ROLE_USER, "content": message["content"]} for message in messages)
+                messages = []
+            # This view belongs to this request; automatic analysis tables remain untouched.
+            provider_tools = (*tuple(tool for tool in self._executable_tools if tool.name != runtime__terminal_analysis.name),
+                              runtime__submit_reply, runtime__ask_user)
+            outcome = await self._compactor.complete_round(self._transcript, [], provider_tools)
+            self._settle_cost()
+            if outcome["status"] != COMPACTION_STATUS_COMPLETED:
+                if outcome["status"] == COMPACTION_STATUS_CONTEXT_OVERFLOW:
+                    state.g_analysis_log.add_issue_line({"occurred_at": build_utc_timestamp(),
+                        "kind": ISSUE_KIND_ERROR, "task_id": self.task_id, "messages": [outcome["detail"]]})
+                return {"status": UNIT_STATUS_FAILED}
+            completion = outcome["completion"]
+            self._transcript.append({"role": ROLE_ASSISTANT, "content": completion["text"],
+                **({"reasoning": completion["reasoning"]} if "reasoning" in completion else {}),
+                "tool_calls": completion["tool_calls"], "malformed_tool_calls": completion["malformed_tool_calls"]})
+            if not completion["tool_calls"] and not completion["malformed_tool_calls"]:
+                # This answer is complete; already accepted input starts its own next exchange in this execution.
                 while not state.g_user_input_queue.empty():
                     message = state.g_user_input_queue.get_nowait()
                     if message is not None:
                         messages.append(message)
-                if messages:
-                    state.archive_user_messages(messages)
-                    self._transcript.extend({"role": ROLE_USER, "content": message["content"]} for message in messages)
-                    messages = []
-                # This view belongs to this request; automatic analysis tables remain untouched.
-                provider_tools = (*tuple(tool for tool in self._executable_tools if tool.name != runtime__terminal_analysis.name),
-                                  runtime__submit_reply, runtime__ask_user)
-                outcome = await self._compactor.complete_round(self._transcript, [], provider_tools)
-                self._settle_cost()
-                if outcome["status"] != COMPACTION_STATUS_COMPLETED:
-                    if outcome["status"] == COMPACTION_STATUS_CONTEXT_OVERFLOW:
-                        state.g_analysis_log.add_issue_line({"occurred_at": build_utc_timestamp(),
-                            "kind": ISSUE_KIND_ERROR, "task_id": self.task_id, "messages": [outcome["detail"]]})
-                    return {"status": UNIT_STATUS_FAILED}
-                completion = outcome["completion"]
-                self._transcript.append({"role": ROLE_ASSISTANT, "content": completion["text"],
-                    **({"reasoning": completion["reasoning"]} if "reasoning" in completion else {}),
-                    "tool_calls": completion["tool_calls"], "malformed_tool_calls": completion["malformed_tool_calls"]})
-                if not completion["tool_calls"] and not completion["malformed_tool_calls"]:
-                    # This answer is complete; already accepted input starts its own next exchange in this execution.
-                    while not state.g_user_input_queue.empty():
-                        message = state.g_user_input_queue.get_nowait()
-                        if message is not None:
-                            messages.append(message)
-                    if not messages:
-                        return {"status": UNIT_STATUS_SUCCESS}
-                    continue
-                tools_by_name = {tool.name: tool for tool in provider_tools}
-                for tool_call in completion["tool_calls"]:
-                    tool_name = tool_call["tool_name"]
-                    if tool_name not in tools_by_name:
-                        self._add_rejection(tool_call["provider_call_id"],
-                                            f"Tool {tool_name} is not available in this request; use the supplied tool names.", {})
-                    else:
-                        await self._call_tool(tools_by_name[tool_name], tool_call, completion["llm_call"]["llm_call_number"])
-                for tool_call in completion["malformed_tool_calls"]:
+                if not messages:
+                    return {"status": UNIT_STATUS_SUCCESS}
+                continue
+            tools_by_name = {tool.name: tool for tool in provider_tools}
+            for tool_call in completion["tool_calls"]:
+                tool_name = tool_call["tool_name"]
+                if tool_name not in tools_by_name:
                     self._add_rejection(tool_call["provider_call_id"],
-                                        f"This tool call was not executed: {tool_call['reason']}",
-                                        {"arguments": tool_call["arguments"]})
-        finally:
-            await self._llm_client.close_llm_client()
-            self._settle_cost()
+                                        f"Tool {tool_name} is not available in this request; use the supplied tool names.", {})
+                else:
+                    await self._call_tool(tools_by_name[tool_name], tool_call, completion["llm_call"]["llm_call_number"])
+            for tool_call in completion["malformed_tool_calls"]:
+                self._add_rejection(tool_call["provider_call_id"],
+                                    f"This tool call was not executed: {tool_call['reason']}",
+                                    {"arguments": tool_call["arguments"]})
 
     def _load_interaction_history(self) -> list[dict]:
         request = response = None
@@ -544,7 +543,7 @@ class ReactUnit(ABC):
         return result
 
     def _settle_cost(self) -> None:
-        cost_milli = self._compactor.get_cost_milli() - self._settled_cost_milli
+        cost_milli = self._llm_client.get_cost_milli() - self._settled_cost_milli
         self._settled_cost_milli += cost_milli
         state.g_budget_ledger.charge_cost(cost_milli)
 

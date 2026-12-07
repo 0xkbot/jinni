@@ -14,6 +14,7 @@ LLM_LINE_KIND_REQUEST = "llm_request"
 LLM_LINE_KIND_JSON_REQUEST = "llm_json_request"
 LLM_LINE_KIND_RESPONSE = "llm_response"
 LLM_LINE_KIND_CALL = "llm_call"
+LLM_LINE_KIND_RETRY = "llm_retry"
 LLM_LINE_KIND_FAILURE = "llm_failure"
 
 COMPACTION_STATUS_COMPLETED = "completed"

@@ -6,11 +6,8 @@ from pathlib import Path
 
 from analyst.core.contract import ROOT_TASK_ID, TASK_ID_PREFIX, AnalysisId, CallId, TaskId, build_id, read_id_number
 from analyst.core.llm.contract import (
-    LLM_LINE_KIND_CALL,
-    LLM_LINE_KIND_FAILURE,
     LLM_LINE_KIND_JSON_REQUEST,
     LLM_LINE_KIND_REQUEST,
-    LLM_LINE_KIND_RESPONSE,
 )
 from analyst.core.runtime.contract import USER_MESSAGES_LINE_KIND
 from analyst.core.store.content import (
@@ -188,9 +185,7 @@ def list_ai_log_records_of_call(data_root: Path, analysis_id: AnalysisId, task_i
     log_path = build_task_llm_log_path(build_analysis_dir(data_root, analysis_id), task_id)
     records = []
     for offset in sorted(offsets):
-        read = _read_line_at(log_path, offset, lambda line: line["kind"] in (
-            LLM_LINE_KIND_REQUEST, LLM_LINE_KIND_JSON_REQUEST, LLM_LINE_KIND_RESPONSE,
-            LLM_LINE_KIND_CALL, LLM_LINE_KIND_FAILURE) and line["detail"]["llm_call_number"] == llm_call_number)
+        read = _read_line_at(log_path, offset, lambda line: line["detail"].get("llm_call_number") == llm_call_number)
         if read["status"] != SERVICE_STATUS_OK:
             return read
         records.append(read["line"])

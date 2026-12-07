@@ -2,7 +2,6 @@ import json
 from collections.abc import AsyncIterator
 
 import json_repair
-from jsonschema import Draft202012Validator
 
 from analyst.core.llm.contract import (
     FINISH_LENGTH,
@@ -51,8 +50,6 @@ _REASONING_PRESERVE_PARAMETERS: dict[str, dict[str, object]] = {
     DIALECT_GENERIC: {},
 }
 CONTEXT_EXCEEDED_ERROR_CODE = "context_length_exceeded"
-
-_OBJECT_VALIDATOR = Draft202012Validator({"type": "object"})
 
 _TRUNCATED_ARGUMENTS_REASON = (
     "the reply was cut off at the output limit (finish_reason length); its tool calls were not executed"
@@ -166,14 +163,7 @@ async def collect_stream_response(chunks: AsyncIterator[dict], settings: dict[st
     return response
 
 
-def build_completion(response: dict, llm_call_number: int, attempt: int, duration_ms: int,
-                     settings: dict[str, object]) -> dict[str, object]:  # Completion
-    message = response["choices"][0]["message"]
-    finish = response["choices"][0]["finish_reason"]
-    content = message.get("content")
-    raw_calls = message.get("tool_calls") or []
-    usage = response["usage"]
-
+def _build_tool_calls(raw_calls: list[dict], finish: str) -> tuple[list[dict], list[dict]]:
     tool_calls: list[dict] = []  # ToolCall
     malformed_tool_calls: list[dict] = []  # MalformedToolCall
     for call in raw_calls:
@@ -191,11 +181,21 @@ def build_completion(response: dict, llm_call_number: int, attempt: int, duratio
             load_error = f"{exception}; "
             raw_input = json_repair.loads(arguments)
         # 模型写的参数可以是任意 JSON 值；只有对象能作为工具参数收下。
-        if _OBJECT_VALIDATOR.is_valid(raw_input):
+        if isinstance(raw_input, dict):
             tool_calls.append({**identity, "raw_input": raw_input})
         else:
             malformed_tool_calls.append({**identity, "arguments": arguments,
                                          "reason": f"{load_error}the arguments did not parse as a JSON object; rewrite them per the tool schema"})
+    return tool_calls, malformed_tool_calls
+
+
+def build_completion(response: dict, llm_call_number: int, attempt: int, duration_ms: int,
+                     settings: dict[str, object]) -> dict[str, object]:  # Completion
+    message = response["choices"][0]["message"]
+    finish = response["choices"][0]["finish_reason"]
+    content = message.get("content")
+    usage = response["usage"]
+    tool_calls, malformed_tool_calls = _build_tool_calls(message.get("tool_calls") or [], finish)
 
     cached_path = _USAGE_CACHED_INPUT_PATHS[settings["dialect"]]
     cached_input_tokens = usage
